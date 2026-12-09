@@ -27,7 +27,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sse_starlette.sse import EventSourceResponse
 
-from config import MAX_TOPIC_LENGTH, MAX_CONCURRENT_JOBS, RATE_LIMIT
+from config import MAX_TOPIC_LENGTH, MAX_CONCURRENT_JOBS, RATE_LIMIT, CORS_ORIGINS
 from db import init_db, create_job, update_job, get_job, count_active_jobs
 from graph import build_graph
 from utils import sanitize_input
@@ -65,11 +65,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Allow cross-origin requests from Vercel frontend
+# Allow cross-origin requests (configure CORS_ORIGINS env var for production)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # For production, replace "*" with your Vercel URL
-    allow_credentials=True,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=CORS_ORIGINS != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -108,55 +108,73 @@ STATUS_MESSAGES = {
 }
 
 
+def _cleanup_finished_queues() -> None:
+    """Evict in-memory SSE queues for jobs that have already finished."""
+    if len(_job_events) <= 100:
+        return
+    for jid in list(_job_events):
+        job = get_job(jid)
+        if not job or job["status"] in ("done", "failed"):
+            _job_events.pop(jid, None)
+
+
 async def _run_research(job_id: str, topic: str, depth: str, compiled_graph) -> None:
-    """Run the LangGraph pipeline in the background and push SSE events."""
+    """Run the LangGraph pipeline in a worker thread and push SSE events."""
     queue = _job_events.setdefault(job_id, asyncio.Queue())
+    loop = asyncio.get_running_loop()
     start_time = time.time()
 
-    try:
-        initial_state = {
-            "topic": topic,
-            "depth": depth,
-            "sub_questions": [],
-            "web_results": [],
-            "paper_results": [],
-            "critique": {},
-            "follow_up_queries": [],
-            "iterations": 0,
-            "errors": [],
-            "final_report": "",
-            "status": "planning",
-        }
+    initial_state = {
+        "topic": topic,
+        "depth": depth,
+        "sub_questions": [],
+        "web_results": [],
+        "paper_results": [],
+        "critique": {},
+        "follow_up_queries": [],
+        "iterations": 0,
+        "errors": [],
+        "final_report": "",
+        "status": "planning",
+    }
+
+    def _emit(event: dict) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, event)
+
+    def _execute_pipeline() -> dict:
+        accumulated_state = dict(initial_state)
+        last_status = None
 
         update_job(job_id, status="running")
 
-        last_status = None
-        final_state = None
-
-        # Stream through graph steps
         for step in compiled_graph.stream(initial_state):
             # Each step is a dict of {node_name: state_update}
             for node_name, state_update in step.items():
+                accumulated_state.update(state_update)
                 current_status = state_update.get("status", last_status)
-                if current_status and current_status != last_status:
+                # Defer "done" until report and final state are persisted to DB
+                if current_status and current_status != last_status and current_status != "done":
                     msg, progress = STATUS_MESSAGES.get(
                         current_status,
                         (f"Working ({current_status})...", 50),
                     )
-                    event = {
+                    _emit({
                         "status": current_status,
                         "message": msg,
                         "progress": progress,
                         "node": node_name,
-                    }
-                    await queue.put(event)
+                    })
                     update_job(job_id, status=current_status)
                     last_status = current_status
-                final_state = state_update
+
+        return accumulated_state
+
+    try:
+        final_state = await asyncio.to_thread(_execute_pipeline)
 
         # ── Done ───────────────────────────────────────────────────────
         duration = time.time() - start_time
-        report = final_state.get("final_report", "") if final_state else ""
+        report = final_state.get("final_report", "")
 
         update_job(
             job_id,
@@ -204,6 +222,7 @@ async def start_research(req: ResearchRequest, request: Request):
             detail=f"Too many concurrent jobs ({active}/{MAX_CONCURRENT_JOBS}). Please try again later.",
         )
 
+    _cleanup_finished_queues()
     job_id = create_job(topic, req.depth)
     _job_events[job_id] = asyncio.Queue()
 
@@ -221,6 +240,21 @@ async def stream_events(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
+    if job["status"] in ("done", "failed") and job_id not in _job_events:
+        msg, progress = STATUS_MESSAGES[job["status"]]
+
+        async def terminal_event():
+            yield {
+                "event": "status",
+                "data": json.dumps({
+                    "status": job["status"],
+                    "message": msg,
+                    "progress": progress,
+                }),
+            }
+
+        return EventSourceResponse(terminal_event())
+
     queue = _job_events.setdefault(job_id, asyncio.Queue())
 
     async def event_generator():
@@ -229,6 +263,7 @@ async def stream_events(job_id: str):
                 event = await asyncio.wait_for(queue.get(), timeout=120)
                 yield {"event": "status", "data": json.dumps(event)}
                 if event.get("status") in ("done", "failed"):
+                    _job_events.pop(job_id, None)
                     break
             except asyncio.TimeoutError:
                 yield {"event": "ping", "data": "keepalive"}

@@ -18,21 +18,21 @@ from agents.critic import critic_node
 from agents.synthesizer import synthesizer_node
 
 
-def supervisor_router(state: ResearchState) -> str:
-    """Conditional edge: decides which node to visit next."""
-    if not state.get("web_results"):
-        return "web_researcher"
-    if not state.get("paper_results"):
-        return "paper_reader"
+def post_paper_reader_router(state: ResearchState) -> str:
+    """Conditional edge after paper_reader: skip critic in quick mode."""
     if state.get("depth") == "quick":
-        return "synthesizer"  # skip critic in quick mode
-    if not state.get("critique"):
-        return "critic"
+        return "synthesizer"
+    return "critic"
+
+
+def post_critic_router(state: ResearchState) -> str:
+    """Conditional edge after critic: loop back to supervisor or synthesize."""
     if (
         state.get("critique", {}).get("quality_score", 10) < QUALITY_THRESHOLD
         and state.get("iterations", 0) < MAX_ITERATIONS
+        and state.get("follow_up_queries")
     ):
-        return "supervisor"  # loop back with follow_up_queries
+        return "supervisor"
     return "synthesizer"
 
 
@@ -51,33 +51,27 @@ def build_graph() -> StateGraph:
     # ── Entry point ────────────────────────────────────────────────────
     graph.set_entry_point("supervisor")
 
-    # ── Conditional edges from supervisor ──────────────────────────────
+    # ── Sequential edges through planning & research ───────────────────
+    graph.add_edge("supervisor", "web_researcher")
+    graph.add_edge("web_researcher", "paper_reader")
+
+    # ── Skip critic in quick mode; run critic in deep mode ─────────────
     graph.add_conditional_edges(
-        "supervisor",
-        supervisor_router,
+        "paper_reader",
+        post_paper_reader_router,
         {
-            "web_researcher": "web_researcher",
-            "paper_reader": "paper_reader",
             "critic": "critic",
             "synthesizer": "synthesizer",
-            "supervisor": "supervisor",
         },
     )
 
-    # ── Sequential edges for specialist agents ─────────────────────────
-    graph.add_edge("web_researcher", "paper_reader")
-    graph.add_edge("paper_reader", "critic")
-
-    # ── Critic routes back through the supervisor router ───────────────
+    # ── Critic either loops back for follow-up research or synthesizes ─
     graph.add_conditional_edges(
         "critic",
-        supervisor_router,
+        post_critic_router,
         {
             "supervisor": "supervisor",
             "synthesizer": "synthesizer",
-            "web_researcher": "web_researcher",
-            "paper_reader": "paper_reader",
-            "critic": "critic",
         },
     )
 

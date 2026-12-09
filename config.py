@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # ── LLM settings ──────────────────────────────────────────────────────
-LLM_MODEL: str = os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")
+LLM_MODEL: str = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
 LLM_TEMPERATURE_PLANNING: float = float(os.getenv("LLM_TEMP_PLANNING", "0.3"))
 LLM_TEMPERATURE_ANALYSIS: float = float(os.getenv("LLM_TEMP_ANALYSIS", "0.2"))
 LLM_TEMPERATURE_SYNTHESIS: float = float(os.getenv("LLM_TEMP_SYNTHESIS", "0.4"))
@@ -33,6 +33,11 @@ QUALITY_THRESHOLD: int = int(os.getenv("QUALITY_THRESHOLD", "7"))
 MAX_TOPIC_LENGTH: int = int(os.getenv("MAX_TOPIC_LENGTH", "500"))
 MAX_CONCURRENT_JOBS: int = int(os.getenv("MAX_CONCURRENT_JOBS", "5"))
 RATE_LIMIT: str = os.getenv("RATE_LIMIT", "10/minute")
+CORS_ORIGINS: list[str] = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "*").split(",")
+    if origin.strip()
+] or ["*"]
 
 # ── Retry settings ────────────────────────────────────────────────────
 RETRY_ATTEMPTS: int = int(os.getenv("RETRY_ATTEMPTS", "3"))

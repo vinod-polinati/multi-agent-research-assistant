@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+import asyncio
 import pytest
 from fastapi.testclient import TestClient
 
-from main import app
+from db import create_job, get_job
+from main import _job_events, _run_research, app
 
 
 @pytest.fixture
@@ -62,3 +64,33 @@ class TestExportReport:
     def test_export_nonexistent_404(self, client):
         resp = client.post("/research/nonexistent/export")
         assert resp.status_code == 404
+
+
+class TestRunResearchPipeline:
+    def test_accumulates_state_and_persists_before_done_event(self, client):
+        job_id = create_job("LLMs", "deep")
+        _job_events[job_id] = asyncio.Queue()
+
+        mock_graph = MagicMock()
+        mock_graph.stream.return_value = [
+            {"supervisor": {"sub_questions": ["q1"], "iterations": 2, "status": "planning"}},
+            {"web_researcher": {"web_results": [{"url": "https://a.com"}], "errors": [], "status": "web_research"}},
+            {"paper_reader": {"paper_results": [{"arxiv_id": "123"}], "errors": [], "status": "paper_research"}},
+            {"synthesizer": {"final_report": "# Final Report", "status": "done"}},
+        ]
+
+        asyncio.run(_run_research(job_id, "LLMs", "deep", mock_graph))
+
+        report_resp = client.get(f"/research/{job_id}/report")
+        assert report_resp.status_code == 200
+        body = report_resp.json()
+        assert body["markdown"] == "# Final Report"
+        assert body["metadata"]["iterations"] == 2
+        assert body["metadata"]["sources_count"] == 2
+
+        events = []
+        queue = _job_events.pop(job_id)
+        while not queue.empty():
+            events.append(queue.get_nowait())
+        assert [e["status"] for e in events] == ["planning", "web_research", "paper_research", "done"]
+        assert get_job(job_id)["report"] == "# Final Report"

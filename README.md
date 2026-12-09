@@ -178,7 +178,7 @@ All parameters are centralised in `config.py` and overridable via environment va
 
 | Parameter                  | Default                    | Env Variable             |
 | -------------------------- | -------------------------- | ------------------------ |
-| LLM Model                  | `llama-3.3-70b-versatile`  | `LLM_MODEL`              |
+| LLM Model                  | `openai/gpt-oss-120b`      | `LLM_MODEL`              |
 | Planning Temperature        | `0.3`                      | `LLM_TEMP_PLANNING`      |
 | Analysis Temperature        | `0.2`                      | `LLM_TEMP_ANALYSIS`      |
 | Synthesis Temperature       | `0.4`                      | `LLM_TEMP_SYNTHESIS`     |

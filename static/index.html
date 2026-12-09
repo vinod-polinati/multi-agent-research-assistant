@@ -13,6 +13,8 @@
         href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
         rel="stylesheet">
     <link rel="stylesheet" href="/style.css">
+    <script src="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js" defer></script>
 </head>
 
 <body>
@@ -95,6 +97,11 @@
                         <span class="pipeline-label">Synthesizer</span>
                     </div>
                 </div>
+                <div class="progress-actions">
+                    <button id="retry-btn" class="secondary-btn hidden">
+                        ← Try Again
+                    </button>
+                </div>
             </div>
         </section>
 
@@ -123,12 +130,12 @@
         let eventSource = null;
 
         // ── API Configuration ─────────────────────────────────────────
-        // When deployed to Vercel, the frontend needs to know where the Render backend is.
-        // If served from localhost (FastAPI static files), use relative path.
-        // Otherwise, inject the Render URL here (e.g. 'https://my-backend.onrender.com')
-        const API_BASE = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
-            ? ''
-            : 'https://multi-agent-research-assistant-backend-qej7.onrender.com'; // ⚠️ UPDATE THIS LINE FOR PRODUCTION
+        // When hosted on Vercel separately from the backend, point to Render.
+        // Everywhere else (localhost, Docker, custom domain served by FastAPI), use relative paths.
+        const API_BASE = window.__API_BASE__
+            || (window.location.hostname.endsWith('.vercel.app')
+                ? 'https://multi-agent-research-assistant-backend-qej7.onrender.com'
+                : '');
 
         // ── Elements ──────────────────────────────────────────────────
         const $ = (sel) => document.querySelector(sel);
@@ -142,6 +149,7 @@
         const progressMessage = $('#progress-message');
         const progressBadge = $('#progress-badge');
         const progressTopic = $('#progress-topic');
+        const retryBtn = $('#retry-btn');
         const reportContent = $('#report-content');
         const reportMeta = $('#report-meta');
         const downloadBtn = $('#download-btn');
@@ -182,7 +190,10 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ topic, depth: currentDepth }),
                 });
-                const data = await res.json();
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || !data.job_id) {
+                    throw new Error(data.detail || `Request failed (${res.status})`);
+                }
                 currentJobId = data.job_id;
 
                 // Show progress
@@ -218,11 +229,13 @@
                     progressMessage.textContent = data.message;
                     progressBadge.textContent = 'failed';
                     progressBadge.className = 'badge badge--error';
+                    retryBtn.classList.remove('hidden');
                 }
             });
 
             eventSource.onerror = () => {
-                // SSE disconnected, try to fetch report anyway
+                // Close SSE before falling back to report polling
+                eventSource.close();
                 setTimeout(() => fetchReport(jobId), 2000);
             };
         }
@@ -234,15 +247,11 @@
 
             // Highlight active pipeline node
             if (data.node) {
-                document.querySelectorAll('.pipeline-node').forEach(n => {
-                    const agent = n.dataset.agent;
-                    if (agent === data.node) {
-                        n.classList.add('active');
-                        n.classList.remove('completed');
-                    } else if (n.classList.contains('active')) {
-                        n.classList.remove('active');
-                        n.classList.add('completed');
-                    }
+                const nodes = Array.from(document.querySelectorAll('.pipeline-node'));
+                const activeIdx = nodes.findIndex(n => n.dataset.agent === data.node);
+                nodes.forEach((n, idx) => {
+                    n.classList.toggle('active', idx === activeIdx);
+                    n.classList.toggle('completed', activeIdx !== -1 && idx < activeIdx);
                 });
             }
         }
@@ -253,6 +262,7 @@
             });
             progressBar.style.width = '0%';
             progressBadge.className = 'badge';
+            retryBtn.classList.add('hidden');
         }
 
         // ── Fetch report ──────────────────────────────────────────────
@@ -264,10 +274,16 @@
                     setTimeout(() => fetchReport(jobId), 3000);
                     return;
                 }
-                const data = await res.json();
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    throw new Error(data.detail || `Failed to load report (${res.status})`);
+                }
                 showReport(data);
             } catch (err) {
-                progressMessage.textContent = '❌ Failed to retrieve report';
+                progressMessage.textContent = `❌ ${err.message || 'Failed to retrieve report'}`;
+                progressBadge.textContent = 'failed';
+                progressBadge.className = 'badge badge--error';
+                retryBtn.classList.remove('hidden');
             }
         }
 
@@ -289,31 +305,46 @@
             `;
         }
 
-        // ── Simple markdown renderer ──────────────────────────────────
+        // ── Safe markdown renderer ────────────────────────────────────
+        function escapeHtml(str) {
+            return str
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function safeUrl(rawUrl) {
+            try {
+                const decoded = rawUrl.replace(/&amp;/g, '&');
+                const parsed = new URL(decoded, window.location.origin);
+                return ['http:', 'https:'].includes(parsed.protocol) ? parsed.href : '#';
+            } catch {
+                return '#';
+            }
+        }
+
         function renderMarkdown(md) {
             if (!md) return '<p>No report content.</p>';
-            return md
-                // Headers
+            if (window.marked && window.DOMPurify) {
+                return window.DOMPurify.sanitize(window.marked.parse(md));
+            }
+            // Offline fallback: escape HTML first, then format basic markdown
+            const escaped = escapeHtml(md);
+            const html = escaped
                 .replace(/^### (.*$)/gm, '<h3>$1</h3>')
                 .replace(/^## (.*$)/gm, '<h2>$1</h2>')
                 .replace(/^# (.*$)/gm, '<h1>$1</h1>')
-                // Bold & italic
                 .replace(/\*\*\*(.*?)\*\*\*/g, '<strong><em>$1</em></strong>')
                 .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
                 .replace(/\*(.*?)\*/g, '<em>$1</em>')
-                // Links
-                .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-                // Unordered lists
+                .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, text, url) =>
+                    `<a href="${escapeHtml(safeUrl(url))}" target="_blank" rel="noopener noreferrer">${text}</a>`)
                 .replace(/^\s*[-*] (.*$)/gm, '<li>$1</li>')
-                // Inline code
                 .replace(/`([^`]+)`/g, '<code>$1</code>')
-                // Horizontal rules
-                .replace(/^---$/gm, '<hr>')
-                // Paragraphs
-                .replace(/\n\n/g, '</p><p>')
-                // Wrap in paragraphs
-                .replace(/^(?!<[hluop]|<li|<hr)/gm, '')
-                + '';
+                .replace(/^---$/gm, '<hr>');
+            return `<p>${html.replace(/\n\n+/g, '</p><p>')}</p>`;
         }
 
         // ── Download ──────────────────────────────────────────────────
@@ -321,6 +352,10 @@
             if (!currentJobId) return;
             try {
                 const res = await fetch(`${API_BASE}/research/${currentJobId}/export`, { method: 'POST' });
+                if (!res.ok) {
+                    const errData = await res.json().catch(() => ({}));
+                    throw new Error(errData.detail || `Export failed (${res.status})`);
+                }
                 const blob = await res.blob();
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
@@ -333,14 +368,22 @@
             }
         });
 
-        // ── New research ──────────────────────────────────────────────
-        newResearchBtn.addEventListener('click', () => {
+        // ── Retry / New research ──────────────────────────────────────
+        function returnToInput(clearTopic) {
+            if (eventSource) {
+                eventSource.close();
+                eventSource = null;
+            }
+            progressSection.classList.add('hidden');
             reportSection.classList.add('hidden');
             inputSection.classList.remove('hidden');
-            topicInput.value = '';
+            if (clearTopic) topicInput.value = '';
             topicInput.focus();
             currentJobId = null;
-        });
+        }
+
+        retryBtn.addEventListener('click', () => returnToInput(false));
+        newResearchBtn.addEventListener('click', () => returnToInput(true));
     </script>
 </body>
 

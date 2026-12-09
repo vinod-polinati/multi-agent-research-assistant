@@ -53,7 +53,8 @@ def web_researcher_node(state: ResearchState) -> dict:
     search = _make_search_fn(client)
 
     sub_questions = state.get("sub_questions", [])
-    web_results: list[dict] = []
+    web_results: list[dict] = list(state.get("web_results", []))
+    seen_urls: set[str] = {r.get("url") for r in web_results if r.get("url")}
     errors: list[str] = list(state.get("errors", []))
 
     current_year = datetime.now().strftime("%Y")
@@ -72,8 +73,13 @@ def web_researcher_node(state: ResearchState) -> dict:
             )
 
             for result in response.get("results", []):
+                url = result.get("url", "")
+                if url and url in seen_urls:
+                    continue
+                if url:
+                    seen_urls.add(url)
                 web_results.append({
-                    "url": result.get("url", ""),
+                    "url": url,
                     "title": result.get("title", ""),
                     "snippet": result.get("content", "")[:1000],
                     "relevance_score": result.get("score", 0.0),

@@ -377,6 +377,12 @@ body::before {
     margin-bottom: 28px;
 }
 
+.progress-actions {
+    display: flex;
+    justify-content: center;
+    margin-top: 20px;
+}
+
 /* ── Pipeline Visualization ────────────────────────────────── */
 .pipeline {
     display: flex;
@@ -517,6 +523,52 @@ body::before {
     margin-left: 20px;
     margin-bottom: 6px;
     list-style-type: '—  ';
+}
+
+.report-content ul,
+.report-content ol {
+    margin-bottom: 14px;
+    padding-left: 8px;
+}
+
+.report-content pre {
+    padding: 14px 16px;
+    margin-bottom: 16px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-glass);
+    border-radius: var(--radius-sm);
+    overflow-x: auto;
+}
+
+.report-content pre code {
+    padding: 0;
+    background: transparent;
+}
+
+.report-content blockquote {
+    border-left: 3px solid var(--accent);
+    padding-left: 14px;
+    margin: 14px 0;
+    color: var(--text-secondary);
+}
+
+.report-content table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 16px;
+    font-size: 14px;
+}
+
+.report-content th,
+.report-content td {
+    padding: 8px 12px;
+    border: 1px solid var(--border-glass);
+    text-align: left;
+}
+
+.report-content th {
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--accent-bright);
 }
 
 .report-content a {

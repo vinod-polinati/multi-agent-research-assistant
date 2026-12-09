@@ -141,7 +141,8 @@ def paper_reader_node(state: ResearchState) -> dict:
     llm = get_llm(temperature=LLM_TEMPERATURE_ANALYSIS)
     sub_questions = state.get("sub_questions", [])
     topic = state.get("topic", "")
-    paper_results: list[dict] = []
+    paper_results: list[dict] = list(state.get("paper_results", []))
+    seen_ids: set[str] = {p.get("arxiv_id") for p in paper_results if p.get("arxiv_id")}
     errors: list[str] = list(state.get("errors", []))
 
     arxiv_client = arxiv.Client()
@@ -159,6 +160,9 @@ def paper_reader_node(state: ResearchState) -> dict:
 
             relevant_count = 0
             for result in arxiv_client.results(search):
+                if result.entry_id and result.entry_id in seen_ids:
+                    continue
+
                 # ── Relevance filter ──────────────────────────────
                 if not _is_relevant(result, topic):
                     logger.debug(
@@ -171,6 +175,8 @@ def paper_reader_node(state: ResearchState) -> dict:
                 if relevant_count >= MAX_ARXIV_RESULTS_PER_QUERY:
                     break
                 relevant_count += 1
+                if result.entry_id:
+                    seen_ids.add(result.entry_id)
 
                 paper_entry = {
                     "arxiv_id": result.entry_id,

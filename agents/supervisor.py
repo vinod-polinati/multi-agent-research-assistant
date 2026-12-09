@@ -120,9 +120,7 @@ def supervisor_node(state: ResearchState) -> dict:
             "sub_questions": new_questions,
             "iterations": iterations + 1,
             "follow_up_queries": [],  # consumed
-            "web_results": [],  # reset for fresh pass
-            "paper_results": [],  # reset for fresh pass
-            "critique": {},  # reset
+            "critique": {},  # reset for fresh evaluation
             "status": "planning",
         }
 
