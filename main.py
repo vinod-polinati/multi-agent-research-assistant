@@ -102,6 +102,8 @@ class JobCreatedResponse(BaseModel):
 
 # ── Background runner ─────────────────────────────────────────────────
 STATUS_MESSAGES = {
+    "pending": ("⏳ Waiting to start...", 5),
+    "running": ("🚀 Starting research pipeline...", 5),
     "planning": ("🧠 Planning research strategy...", 10),
     "web_research": ("🔍 Searching the web...", 35),
     "paper_research": ("📄 Reading academic papers...", 60),
@@ -110,6 +112,14 @@ STATUS_MESSAGES = {
     "done": ("✅ Report complete!", 100),
     "failed": ("❌ Research failed.", 100),
     "cancelled": ("🛑 Research cancelled.", 100),
+}
+
+STATUS_TO_NODE = {
+    "planning": "supervisor",
+    "web_research": "web_researcher",
+    "paper_research": "paper_reader",
+    "critiquing": "critic",
+    "synthesizing": "synthesizer",
 }
 
 
@@ -382,9 +392,20 @@ async def stream_events(job_id: str):
     queue = _job_events.setdefault(job_id, asyncio.Queue())
 
     async def event_generator():
+        if queue.empty() and job["status"] in STATUS_MESSAGES:
+            msg, progress = STATUS_MESSAGES[job["status"]]
+            snapshot = {
+                "status": job["status"],
+                "message": msg,
+                "progress": progress,
+            }
+            if job["status"] in STATUS_TO_NODE:
+                snapshot["node"] = STATUS_TO_NODE[job["status"]]
+            yield {"event": "status", "data": json.dumps(snapshot)}
+
         while True:
             try:
-                event = await asyncio.wait_for(queue.get(), timeout=120)
+                event = await asyncio.wait_for(queue.get(), timeout=15)
                 yield {"event": "status", "data": json.dumps(event)}
                 if event.get("status") in ("done", "failed", "cancelled"):
                     _job_events.pop(job_id, None)

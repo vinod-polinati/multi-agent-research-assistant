@@ -17,14 +17,18 @@
     const HISTORY_KEY = 'research_history_v1';
     const THEME_KEY = 'research_theme';
     const MAX_HISTORY_ITEMS = 20;
+    const MAX_SSE_RECONNECTS = 6;
 
     // ── State ─────────────────────────────────────────────────────
     let currentJobId = null;
     let currentDepth = 'quick';
+    let activeJobTopic = '';
+    let activeJobDepth = 'quick';
     let currentReportMarkdown = '';
     let currentSources = { web: [], papers: [] };
     let activeSourceFilter = 'all';
     let eventSource = null;
+    let sseReconnectAttempts = 0;
     let timerInterval = null;
     let progressStartedAt = null;
     let lastLoggedKey = null;
@@ -581,11 +585,29 @@
         reportSection.classList.add('hidden');
         progressSection.classList.remove('hidden');
 
+        activeJobTopic = topic || topicInput.value.trim();
+        activeJobDepth = depth || currentDepth;
+        sseReconnectAttempts = 0;
+
         progressTopic.textContent = topic || 'Researching...';
         progressDepthChip.textContent = depth === 'deep' ? '🔬 Deep' : '⚡ Quick';
         resetPipeline(depth);
         startTimer(startedAtMs);
         appendActivityLog('init', 'Connected to research pipeline');
+    }
+
+    function setProgressTerminalState(badgeText, message) {
+        if (eventSource) {
+            eventSource.close();
+            eventSource = null;
+        }
+        stopTimer();
+        progressMessage.textContent = message;
+        progressBadge.textContent = badgeText;
+        progressBadge.className = 'badge badge--error';
+        stopResearchBtn.classList.add('hidden');
+        cancelProgressBtn.textContent = '← Edit Topic';
+        retryBtn.classList.remove('hidden');
     }
 
     // ── SSE streaming ─────────────────────────────────────────────
@@ -594,6 +616,7 @@
         eventSource = new EventSource(`${API_BASE}/research/${jobId}/stream`);
 
         eventSource.addEventListener('status', (e) => {
+            sseReconnectAttempts = 0;
             const data = JSON.parse(e.data);
             updateProgress(data);
 
@@ -603,32 +626,70 @@
                 updateHistoryStatus(jobId, 'done');
                 fetchReport(jobId);
             } else if (data.status === 'failed') {
-                eventSource.close();
-                stopTimer();
                 updateHistoryStatus(jobId, 'failed');
-                progressMessage.textContent = data.message;
-                progressBadge.textContent = 'failed';
-                progressBadge.className = 'badge badge--error';
-                stopResearchBtn.classList.add('hidden');
-                retryBtn.classList.remove('hidden');
+                setProgressTerminalState('failed', data.message);
                 showToast('Research failed. You can try again.', 'error');
             } else if (data.status === 'cancelled') {
-                eventSource.close();
-                stopTimer();
                 updateHistoryStatus(jobId, 'cancelled');
-                progressMessage.textContent = data.message;
-                progressBadge.textContent = 'cancelled';
-                progressBadge.className = 'badge badge--error';
-                stopResearchBtn.classList.add('hidden');
-                retryBtn.classList.remove('hidden');
+                setProgressTerminalState('cancelled', data.message);
             }
         });
 
         eventSource.onerror = () => {
-            // Close SSE before falling back to report polling
-            eventSource.close();
-            setTimeout(() => fetchReport(jobId), 2000);
+            if (eventSource) {
+                eventSource.close();
+                eventSource = null;
+            }
+            setTimeout(() => recoverAfterStreamError(jobId), 2000);
         };
+    }
+
+    async function recoverAfterStreamError(jobId) {
+        if (currentJobId !== jobId) return;
+
+        try {
+            const res = await fetch(`${API_BASE}/research/${jobId}/report`);
+            if (currentJobId !== jobId) return;
+
+            if (res.status === 202) {
+                if (sseReconnectAttempts < MAX_SSE_RECONNECTS) {
+                    sseReconnectAttempts += 1;
+                    appendActivityLog('reconnect', `Reconnecting live stream (${sseReconnectAttempts}/${MAX_SSE_RECONNECTS})...`);
+                    connectSSE(jobId);
+                } else {
+                    setTimeout(() => fetchReport(jobId), 3000);
+                }
+                return;
+            }
+            if (res.status === 404) {
+                updateHistoryStatus(jobId, 'failed');
+                setProgressTerminalState(
+                    'lost',
+                    '❌ Job not found on server (the backend may have restarted or redeployed). Click Try Again to re-run.',
+                );
+                showToast('Research session expired on server. Click Try Again to re-run.', 'error');
+                return;
+            }
+            if (res.status === 409) {
+                updateHistoryStatus(jobId, 'cancelled');
+                setProgressTerminalState('cancelled', '🛑 Research cancelled.');
+                return;
+            }
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(data.detail || `Failed to load report (${res.status})`);
+            }
+            stopTimer();
+            updateHistoryStatus(jobId, 'done');
+            showReport(data);
+        } catch (err) {
+            if (sseReconnectAttempts < MAX_SSE_RECONNECTS) {
+                sseReconnectAttempts += 1;
+                setTimeout(() => recoverAfterStreamError(jobId), 3000);
+                return;
+            }
+            setProgressTerminalState('failed', `❌ ${err.message || 'Lost connection to server'}`);
+        }
     }
 
     function updateProgress(data) {
@@ -694,6 +755,7 @@
         stopResearchBtn.classList.remove('hidden');
         stopResearchBtn.disabled = false;
         stopResearchBtn.textContent = '🛑 Stop Research';
+        cancelProgressBtn.textContent = '← Leave Running';
         retryBtn.classList.add('hidden');
     }
 
@@ -749,18 +811,23 @@
 
         try {
             const res = await fetch(`${API_BASE}/research/${jobId}/report`);
+            if (currentJobId !== jobId) return;
+
             if (res.status === 202) {
                 setTimeout(() => fetchReport(jobId), 3000);
                 return;
             }
+            if (res.status === 404) {
+                updateHistoryStatus(jobId, 'failed');
+                setProgressTerminalState(
+                    'lost',
+                    '❌ Job not found on server (the backend may have restarted or redeployed). Click Try Again to re-run.',
+                );
+                return;
+            }
             if (res.status === 409) {
-                stopTimer();
                 updateHistoryStatus(jobId, 'cancelled');
-                progressMessage.textContent = '🛑 Research cancelled.';
-                progressBadge.textContent = 'cancelled';
-                progressBadge.className = 'badge badge--error';
-                stopResearchBtn.classList.add('hidden');
-                retryBtn.classList.remove('hidden');
+                setProgressTerminalState('cancelled', '🛑 Research cancelled.');
                 return;
             }
             const data = await res.json().catch(() => ({}));
@@ -771,12 +838,7 @@
             updateHistoryStatus(jobId, 'done');
             showReport(data);
         } catch (err) {
-            stopTimer();
-            progressMessage.textContent = `❌ ${err.message || 'Failed to retrieve report'}`;
-            progressBadge.textContent = 'failed';
-            progressBadge.className = 'badge badge--error';
-            stopResearchBtn.classList.add('hidden');
-            retryBtn.classList.remove('hidden');
+            setProgressTerminalState('failed', `❌ ${err.message || 'Failed to retrieve report'}`);
         }
     }
 
@@ -1192,7 +1254,17 @@
     }
 
     cancelProgressBtn.addEventListener('click', () => returnToInput(false));
-    retryBtn.addEventListener('click', () => returnToInput(false));
+    retryBtn.addEventListener('click', () => {
+        const retryTopic = (activeJobTopic || topicInput.value || '').trim();
+        if (!retryTopic) {
+            returnToInput(false);
+            return;
+        }
+        topicInput.value = retryTopic;
+        updateCharCounter();
+        setDepth(activeJobDepth || currentDepth);
+        startResearch();
+    });
     newResearchBtn.addEventListener('click', () => returnToInput(true));
 
     // ── Initialization ────────────────────────────────────────────
