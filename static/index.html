@@ -13,20 +13,61 @@
         href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
         rel="stylesheet">
     <link rel="stylesheet" href="/style.css">
+    <script>
+        // Apply saved theme immediately to prevent flash of unstyled theme
+        (function () {
+            try {
+                const saved = localStorage.getItem('research_theme');
+                if (saved === 'light') {
+                    document.documentElement.setAttribute('data-theme', 'light');
+                }
+            } catch (_) { /* ignore storage errors */ }
+        })();
+    </script>
     <script src="https://cdn.jsdelivr.net/npm/marked@15.0.7/marked.min.js" defer></script>
     <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js" defer></script>
+    <script src="/app.js" defer></script>
 </head>
 
 <body>
+    <!-- ── Toast Notifications ────────────────────────────────── -->
+    <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
     <div class="app">
         <!-- ── Header ──────────────────────────────────────────── -->
         <header class="header">
             <div class="header__brand">
-                <div class="header__icon">🔬</div>
+                <div class="header__icon" aria-hidden="true">🔬</div>
                 <div>
                     <h1 class="header__title">Research Assistant</h1>
                     <p class="header__subtitle">Multi-Agent · Groq · LangGraph</p>
                 </div>
+            </div>
+
+            <div class="header__actions">
+                <div class="history-wrapper">
+                    <button id="history-toggle-btn" class="icon-btn" type="button"
+                        aria-expanded="false" aria-controls="history-drawer" title="Recent research">
+                        <span>🕘</span>
+                        <span class="icon-btn__label">Recent</span>
+                        <span id="history-count" class="history-count hidden">0</span>
+                    </button>
+
+                    <div id="history-drawer" class="history-drawer glass-card hidden" role="region"
+                        aria-label="Recent research history">
+                        <div class="history-drawer__header">
+                            <span class="history-drawer__title">Recent Research</span>
+                            <button id="refresh-history-btn" class="text-btn" type="button" title="Refresh history">↻ Refresh</button>
+                        </div>
+                        <ul id="history-list" class="history-list"></ul>
+                        <p id="history-empty" class="history-empty">No recent research yet.</p>
+                    </div>
+                </div>
+
+                <button id="theme-toggle-btn" class="icon-btn" type="button"
+                    aria-label="Toggle color theme" title="Toggle light/dark theme">
+                    <span id="theme-icon">☀️</span>
+                </button>
             </div>
         </header>
 
@@ -35,21 +76,49 @@
             <div class="input-card glass-card">
                 <h2 class="input-card__title">What would you like to research?</h2>
                 <div class="input-group">
-                    <input type="text" id="topic-input" class="input-field"
+                    <label for="topic-input" class="sr-only">Research topic</label>
+                    <input type="text" id="topic-input" class="input-field" maxlength="500"
                         placeholder="e.g. Recent advances in quantum computing error correction" autocomplete="off">
+                    <div class="input-meta">
+                        <span id="input-error" class="input-error hidden" role="alert"></span>
+                        <span id="char-counter" class="char-counter">0 / 500</span>
+                    </div>
                 </div>
+
+                <div class="starter-topics" aria-label="Example topics">
+                    <span class="starter-label">Try:</span>
+                    <button type="button" class="topic-chip"
+                        data-topic="Recent advances in quantum computing error correction">
+                        Quantum error correction
+                    </button>
+                    <button type="button" class="topic-chip"
+                        data-topic="Agentic RAG architectures and evaluation benchmarks">
+                        Agentic RAG benchmarks
+                    </button>
+                    <button type="button" class="topic-chip"
+                        data-topic="CRISPR base editing clinical trials and safety">
+                        CRISPR base editing
+                    </button>
+                    <button type="button" class="topic-chip"
+                        data-topic="Small language models vs frontier models on reasoning tasks">
+                        SLMs vs frontier reasoning
+                    </button>
+                </div>
+
                 <div class="controls">
-                    <div class="depth-toggle" id="depth-toggle">
-                        <button class="depth-btn active" data-depth="quick" id="btn-quick">
+                    <div class="depth-toggle" id="depth-toggle" role="group" aria-label="Research depth">
+                        <button class="depth-btn active" type="button" data-depth="quick" id="btn-quick"
+                            aria-pressed="true">
                             ⚡ Quick
                         </button>
-                        <button class="depth-btn" data-depth="deep" id="btn-deep">
+                        <button class="depth-btn" type="button" data-depth="deep" id="btn-deep"
+                            aria-pressed="false">
                             🔬 Deep
                         </button>
                     </div>
-                    <button id="start-btn" class="primary-btn">
+                    <button id="start-btn" class="primary-btn" type="button">
                         Start Research
-                        <span class="btn-arrow">→</span>
+                        <span class="btn-arrow" aria-hidden="true">→</span>
                     </button>
                 </div>
                 <p class="depth-hint" id="depth-hint">
@@ -62,13 +131,20 @@
         <section id="progress-section" class="section progress-section hidden">
             <div class="progress-card glass-card">
                 <div class="progress-header">
-                    <h2 id="progress-topic" class="progress-topic">Researching...</h2>
-                    <span id="progress-badge" class="badge">planning</span>
+                    <div class="progress-title-group">
+                        <h2 id="progress-topic" class="progress-topic">Researching...</h2>
+                        <div class="progress-submeta">
+                            <span id="progress-depth-chip" class="meta-chip meta-chip--compact">⚡ Quick</span>
+                            <span id="progress-timer" class="progress-timer" aria-label="Elapsed time">00:00</span>
+                        </div>
+                    </div>
+                    <span id="progress-badge" class="badge" aria-live="polite">planning</span>
                 </div>
-                <div class="progress-bar-container">
+                <div class="progress-bar-container" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+                    aria-valuenow="0" id="progress-bar-track">
                     <div class="progress-bar" id="progress-bar" style="width: 0%"></div>
                 </div>
-                <p id="progress-message" class="progress-message">Initializing agents...</p>
+                <p id="progress-message" class="progress-message" aria-live="polite">Initializing agents...</p>
 
                 <!-- Agent pipeline visualization -->
                 <div class="pipeline" id="pipeline">
@@ -90,6 +166,7 @@
                     <div class="pipeline-node" data-agent="critic">
                         <span class="pipeline-icon">🔎</span>
                         <span class="pipeline-label">Critic</span>
+                        <span class="pipeline-sublabel">Skipped</span>
                     </div>
                     <div class="pipeline-connector"></div>
                     <div class="pipeline-node" data-agent="synthesizer">
@@ -97,9 +174,42 @@
                         <span class="pipeline-label">Synthesizer</span>
                     </div>
                 </div>
+
+                <!-- Live research plan & findings -->
+                <div id="live-insights" class="live-insights hidden">
+                    <div id="live-counters" class="live-counters">
+                        <span id="live-web-count" class="meta-chip meta-chip--compact">🌐 0 web</span>
+                        <span id="live-paper-count" class="meta-chip meta-chip--compact">📄 0 papers</span>
+                        <span id="live-critic-score" class="meta-chip meta-chip--compact hidden">⭐ Quality: -/10</span>
+                    </div>
+                    <div id="live-subquestions-wrap" class="live-block hidden">
+                        <div class="live-block__title">Planned Sub-Questions</div>
+                        <ul id="live-subquestions" class="live-list"></ul>
+                    </div>
+                    <div id="live-critique-wrap" class="live-block hidden">
+                        <div class="live-block__title">Critic Review</div>
+                        <ul id="live-critique-gaps" class="live-list"></ul>
+                    </div>
+                </div>
+
+                <!-- Live activity timeline -->
+                <div class="activity-log-container">
+                    <div class="activity-log-header">
+                        <span>Activity Log</span>
+                        <span id="activity-iteration" class="activity-iteration hidden">Iteration 1</span>
+                    </div>
+                    <ul id="activity-log" class="activity-log" aria-live="polite"></ul>
+                </div>
+
                 <div class="progress-actions">
-                    <button id="retry-btn" class="secondary-btn hidden">
-                        ← Try Again
+                    <button id="stop-research-btn" class="danger-btn" type="button">
+                        🛑 Stop Research
+                    </button>
+                    <button id="cancel-progress-btn" class="secondary-btn" type="button">
+                        ← Leave Running
+                    </button>
+                    <button id="retry-btn" class="secondary-btn hidden" type="button">
+                        ↻ Try Again
                     </button>
                 </div>
             </div>
@@ -110,281 +220,80 @@
             <div class="report-header">
                 <div class="report-meta" id="report-meta"></div>
                 <div class="report-actions">
-                    <button id="download-btn" class="secondary-btn">
+                    <button id="copy-md-btn" class="secondary-btn" type="button">
+                        📋 Copy Markdown
+                    </button>
+                    <button id="download-btn" class="secondary-btn" type="button">
                         📥 Download .md
                     </button>
-                    <button id="new-research-btn" class="secondary-btn">
+                    <button id="print-btn" class="secondary-btn" type="button">
+                        🖨️ Print / PDF
+                    </button>
+                    <button id="new-research-btn" class="secondary-btn" type="button">
                         🔬 New Research
                     </button>
                 </div>
             </div>
-            <div class="report-card glass-card">
-                <div id="report-content" class="report-content markdown-body"></div>
+
+            <div id="report-errors-banner" class="error-banner glass-card hidden" role="alert">
+                <div class="error-banner__header">
+                    <span>⚠️ Some research steps reported partial errors</span>
+                    <button id="toggle-errors-btn" class="text-btn" type="button">Show details</button>
+                </div>
+                <ul id="report-errors-list" class="error-banner__list hidden"></ul>
+            </div>
+
+            <div class="report-tabs" role="tablist" aria-label="Report views">
+                <button id="tab-report" class="report-tab active" type="button" role="tab"
+                    aria-selected="true" aria-controls="report-view">
+                    📄 Report
+                </button>
+                <button id="tab-sources" class="report-tab" type="button" role="tab"
+                    aria-selected="false" aria-controls="sources-panel">
+                    📚 Sources (<span id="sources-tab-count">0</span>)
+                </button>
+            </div>
+
+            <div id="report-view">
+                <!-- Mobile / inline collapsible TOC -->
+                <details id="toc-mobile" class="toc-mobile glass-card hidden">
+                    <summary class="toc-mobile__summary">📑 Table of Contents</summary>
+                    <nav id="toc-mobile-nav" class="toc-nav" aria-label="Report table of contents"></nav>
+                </details>
+
+                <div class="report-layout">
+                    <aside id="toc-sidebar" class="toc-sidebar glass-card hidden" aria-label="Table of contents">
+                        <h3 class="toc-title">On this page</h3>
+                        <nav id="toc-nav" class="toc-nav"></nav>
+                    </aside>
+
+                    <div class="report-card glass-card">
+                        <div id="report-content" class="report-content markdown-body"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="sources-panel" class="sources-panel glass-card hidden" role="tabpanel"
+                aria-labelledby="tab-sources">
+                <div class="sources-toolbar">
+                    <div class="sources-filters" role="group" aria-label="Filter sources">
+                        <button type="button" class="source-filter-btn active" data-filter="all">All</button>
+                        <button type="button" class="source-filter-btn" data-filter="web">🌐 Web</button>
+                        <button type="button" class="source-filter-btn" data-filter="papers">📄 Papers</button>
+                    </div>
+                    <input type="search" id="sources-search" class="sources-search"
+                        placeholder="Filter sources by title, URL, or summary...">
+                </div>
+                <div id="sources-list" class="sources-list"></div>
+                <p id="sources-empty" class="sources-empty hidden">No matching sources found.</p>
             </div>
         </section>
     </div>
 
-    <script>
-        let currentJobId = null;
-        let currentDepth = 'quick';
-        let eventSource = null;
-
-        // ── API Configuration ─────────────────────────────────────────
-        // When hosted on Vercel separately from the backend, point to Render.
-        // Everywhere else (localhost, Docker, custom domain served by FastAPI), use relative paths.
-        const API_BASE = window.__API_BASE__
-            || (window.location.hostname.endsWith('.vercel.app')
-                ? 'https://multi-agent-research-assistant-backend-qej7.onrender.com'
-                : '');
-
-        // ── Elements ──────────────────────────────────────────────────
-        const $ = (sel) => document.querySelector(sel);
-        const inputSection = $('#input-section');
-        const progressSection = $('#progress-section');
-        const reportSection = $('#report-section');
-        const topicInput = $('#topic-input');
-        const startBtn = $('#start-btn');
-        const depthHint = $('#depth-hint');
-        const progressBar = $('#progress-bar');
-        const progressMessage = $('#progress-message');
-        const progressBadge = $('#progress-badge');
-        const progressTopic = $('#progress-topic');
-        const retryBtn = $('#retry-btn');
-        const reportContent = $('#report-content');
-        const reportMeta = $('#report-meta');
-        const downloadBtn = $('#download-btn');
-        const newResearchBtn = $('#new-research-btn');
-
-        // ── Depth toggle ──────────────────────────────────────────────
-        document.querySelectorAll('.depth-btn').forEach(btn => {
-            btn.addEventListener('click', () => {
-                document.querySelectorAll('.depth-btn').forEach(b => b.classList.remove('active'));
-                btn.classList.add('active');
-                currentDepth = btn.dataset.depth;
-                depthHint.textContent = currentDepth === 'quick'
-                    ? 'Quick mode skips quality review for faster results (~2 min)'
-                    : 'Deep mode includes critic review and may loop for higher quality (~5 min)';
-            });
-        });
-
-        // ── Start research ────────────────────────────────────────────
-        startBtn.addEventListener('click', startResearch);
-        topicInput.addEventListener('keydown', e => {
-            if (e.key === 'Enter') startResearch();
-        });
-
-        async function startResearch() {
-            const topic = topicInput.value.trim();
-            if (!topic) {
-                topicInput.classList.add('shake');
-                setTimeout(() => topicInput.classList.remove('shake'), 600);
-                return;
-            }
-
-            startBtn.disabled = true;
-            startBtn.innerHTML = '<span class="spinner"></span> Starting...';
-
-            try {
-                const res = await fetch(`${API_BASE}/research`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ topic, depth: currentDepth }),
-                });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok || !data.job_id) {
-                    throw new Error(data.detail || `Request failed (${res.status})`);
-                }
-                currentJobId = data.job_id;
-
-                // Show progress
-                inputSection.classList.add('hidden');
-                progressSection.classList.remove('hidden');
-                progressTopic.textContent = topic;
-                resetPipeline();
-
-                // Connect SSE
-                connectSSE(currentJobId);
-            } catch (err) {
-                alert('Failed to start research: ' + err.message);
-            } finally {
-                startBtn.disabled = false;
-                startBtn.innerHTML = 'Start Research <span class="btn-arrow">→</span>';
-            }
-        }
-
-        // ── SSE streaming ─────────────────────────────────────────────
-        function connectSSE(jobId) {
-            if (eventSource) eventSource.close();
-            eventSource = new EventSource(`${API_BASE}/research/${jobId}/stream`);
-
-            eventSource.addEventListener('status', (e) => {
-                const data = JSON.parse(e.data);
-                updateProgress(data);
-
-                if (data.status === 'done') {
-                    eventSource.close();
-                    fetchReport(jobId);
-                } else if (data.status === 'failed') {
-                    eventSource.close();
-                    progressMessage.textContent = data.message;
-                    progressBadge.textContent = 'failed';
-                    progressBadge.className = 'badge badge--error';
-                    retryBtn.classList.remove('hidden');
-                }
-            });
-
-            eventSource.onerror = () => {
-                // Close SSE before falling back to report polling
-                eventSource.close();
-                setTimeout(() => fetchReport(jobId), 2000);
-            };
-        }
-
-        function updateProgress(data) {
-            progressBar.style.width = `${data.progress}%`;
-            progressMessage.textContent = data.message;
-            progressBadge.textContent = data.status;
-
-            // Highlight active pipeline node
-            if (data.node) {
-                const nodes = Array.from(document.querySelectorAll('.pipeline-node'));
-                const activeIdx = nodes.findIndex(n => n.dataset.agent === data.node);
-                nodes.forEach((n, idx) => {
-                    n.classList.toggle('active', idx === activeIdx);
-                    n.classList.toggle('completed', activeIdx !== -1 && idx < activeIdx);
-                });
-            }
-        }
-
-        function resetPipeline() {
-            document.querySelectorAll('.pipeline-node').forEach(n => {
-                n.classList.remove('active', 'completed');
-            });
-            progressBar.style.width = '0%';
-            progressBadge.className = 'badge';
-            retryBtn.classList.add('hidden');
-        }
-
-        // ── Fetch report ──────────────────────────────────────────────
-        async function fetchReport(jobId) {
-            try {
-                const res = await fetch(`${API_BASE}/research/${jobId}/report`);
-                if (res.status === 202) {
-                    // Still in progress, retry
-                    setTimeout(() => fetchReport(jobId), 3000);
-                    return;
-                }
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                    throw new Error(data.detail || `Failed to load report (${res.status})`);
-                }
-                showReport(data);
-            } catch (err) {
-                progressMessage.textContent = `❌ ${err.message || 'Failed to retrieve report'}`;
-                progressBadge.textContent = 'failed';
-                progressBadge.className = 'badge badge--error';
-                retryBtn.classList.remove('hidden');
-            }
-        }
-
-        function showReport(data) {
-            progressSection.classList.add('hidden');
-            reportSection.classList.remove('hidden');
-
-            reportContent.innerHTML = renderMarkdown(data.markdown);
-
-            const meta = data.metadata;
-            const duration = meta.duration_seconds
-                ? `${Math.round(meta.duration_seconds)}s`
-                : 'N/A';
-            reportMeta.innerHTML = `
-                <span class="meta-chip">📊 ${meta.sources_count} sources</span>
-                <span class="meta-chip">🔄 ${meta.iterations} iteration${meta.iterations > 1 ? 's' : ''}</span>
-                <span class="meta-chip">⏱️ ${duration}</span>
-                <span class="meta-chip">${meta.depth === 'deep' ? '🔬 Deep' : '⚡ Quick'}</span>
-            `;
-        }
-
-        // ── Safe markdown renderer ────────────────────────────────────
-        function escapeHtml(str) {
-            return str
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;')
-                .replace(/'/g, '&#39;');
-        }
-
-        function safeUrl(rawUrl) {
-            try {
-                const decoded = rawUrl.replace(/&amp;/g, '&');
-                const parsed = new URL(decoded, window.location.origin);
-                return ['http:', 'https:'].includes(parsed.protocol) ? parsed.href : '#';
-            } catch {
-                return '#';
-            }
-        }
-
-        function renderMarkdown(md) {
-            if (!md) return '<p>No report content.</p>';
-            if (window.marked && window.DOMPurify) {
-                return window.DOMPurify.sanitize(window.marked.parse(md));
-            }
-            // Offline fallback: escape HTML first, then format basic markdown
-            const escaped = escapeHtml(md);
-            const html = escaped
-                .replace(/^### (.*$)/gm, '<h3>$1</h3>')
-                .replace(/^## (.*$)/gm, '<h2>$1</h2>')
-                .replace(/^# (.*$)/gm, '<h1>$1</h1>')
-                .replace(/\*\*\*(.*?)\*\*\*/g, '<strong><em>$1</em></strong>')
-                .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-                .replace(/\*(.*?)\*/g, '<em>$1</em>')
-                .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, text, url) =>
-                    `<a href="${escapeHtml(safeUrl(url))}" target="_blank" rel="noopener noreferrer">${text}</a>`)
-                .replace(/^\s*[-*] (.*$)/gm, '<li>$1</li>')
-                .replace(/`([^`]+)`/g, '<code>$1</code>')
-                .replace(/^---$/gm, '<hr>');
-            return `<p>${html.replace(/\n\n+/g, '</p><p>')}</p>`;
-        }
-
-        // ── Download ──────────────────────────────────────────────────
-        downloadBtn.addEventListener('click', async () => {
-            if (!currentJobId) return;
-            try {
-                const res = await fetch(`${API_BASE}/research/${currentJobId}/export`, { method: 'POST' });
-                if (!res.ok) {
-                    const errData = await res.json().catch(() => ({}));
-                    throw new Error(errData.detail || `Export failed (${res.status})`);
-                }
-                const blob = await res.blob();
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = `report_${currentJobId.slice(0, 8)}.md`;
-                a.click();
-                URL.revokeObjectURL(url);
-            } catch (err) {
-                alert('Download failed: ' + err.message);
-            }
-        });
-
-        // ── Retry / New research ──────────────────────────────────────
-        function returnToInput(clearTopic) {
-            if (eventSource) {
-                eventSource.close();
-                eventSource = null;
-            }
-            progressSection.classList.add('hidden');
-            reportSection.classList.add('hidden');
-            inputSection.classList.remove('hidden');
-            if (clearTopic) topicInput.value = '';
-            topicInput.focus();
-            currentJobId = null;
-        }
-
-        retryBtn.addEventListener('click', () => returnToInput(false));
-        newResearchBtn.addEventListener('click', () => returnToInput(true));
-    </script>
+    <button id="back-to-top-btn" class="back-to-top hidden" type="button" aria-label="Back to top"
+        title="Back to top">
+        ↑
+    </button>
 </body>
 
 </html>

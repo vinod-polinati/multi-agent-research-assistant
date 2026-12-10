@@ -113,3 +113,25 @@ def count_active_jobs() -> int:
             "SELECT COUNT(*) as cnt FROM jobs WHERE status IN ('pending', 'running', 'planning', 'web_research', 'paper_research', 'critiquing', 'synthesizing')"
         ).fetchone()
     return row["cnt"] if row else 0
+
+
+def list_jobs(limit: int = 20) -> list[dict]:
+    """Return recent jobs (metadata only, newest first)."""
+    with _get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, topic, depth, status, created_at, finished_at, duration_seconds
+            FROM jobs
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def delete_job(job_id: str) -> bool:
+    """Delete a job by ID. Returns True if a row was deleted."""
+    with _get_conn() as conn:
+        cursor = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+    return cursor.rowcount > 0

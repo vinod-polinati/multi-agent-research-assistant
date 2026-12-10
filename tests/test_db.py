@@ -1,6 +1,6 @@
 """Tests for db.py — CRUD operations with isolated temp database."""
 
-from db import create_job, get_job, update_job, count_active_jobs
+from db import create_job, get_job, update_job, count_active_jobs, list_jobs, delete_job
 
 
 class TestCreateAndGetJob:
@@ -59,3 +59,21 @@ class TestCountActiveJobs:
         j1 = create_job("topic", "quick")
         update_job(j1, status="done")
         assert count_active_jobs() == 0
+
+
+class TestListAndDeleteJobs:
+    def test_list_jobs_returns_recent_metadata(self):
+        j1 = create_job("first", "quick")
+        j2 = create_job("second", "deep")
+        jobs = list_jobs(limit=10)
+        ids = [j["id"] for j in jobs]
+        assert j1 in ids
+        assert j2 in ids
+        assert jobs[0]["id"] == j2
+        assert "report" not in jobs[0]
+
+    def test_delete_job_removes_row(self):
+        j1 = create_job("to delete", "quick")
+        assert delete_job(j1) is True
+        assert get_job(j1) is None
+        assert delete_job(j1) is False

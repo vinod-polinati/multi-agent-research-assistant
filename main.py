@@ -8,8 +8,6 @@ Endpoints:
   POST /research/{id}/export  → download report as .md file
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 import logging
@@ -28,7 +26,7 @@ from slowapi.util import get_remote_address
 from sse_starlette.sse import EventSourceResponse
 
 from config import MAX_TOPIC_LENGTH, MAX_CONCURRENT_JOBS, RATE_LIMIT, CORS_ORIGINS
-from db import init_db, create_job, update_job, get_job, count_active_jobs
+from db import init_db, create_job, update_job, get_job, count_active_jobs, list_jobs, delete_job
 from graph import build_graph
 from utils import sanitize_input
 
@@ -40,8 +38,14 @@ logger = logging.getLogger(__name__)
 REPORTS_DIR = Path(__file__).parent / "reports"
 REPORTS_DIR.mkdir(exist_ok=True)
 
-# ── In-memory event queues per job (for SSE) ───────────────────────────
+# ── In-memory event queues & cancellation tracking per job ─────────────
 _job_events: dict[str, asyncio.Queue] = {}
+_job_tasks: dict[str, asyncio.Task] = {}
+_cancelled_jobs: set[str] = set()
+
+
+class _JobCancelledError(Exception):
+    """Raised internally inside worker thread when a job is cancelled."""
 
 # ── Rate limiting ─────────────────────────────────────────────────────
 limiter = Limiter(key_func=get_remote_address)
@@ -105,6 +109,7 @@ STATUS_MESSAGES = {
     "synthesizing": ("✍️ Writing the report...", 90),
     "done": ("✅ Report complete!", 100),
     "failed": ("❌ Research failed.", 100),
+    "cancelled": ("🛑 Research cancelled.", 100),
 }
 
 
@@ -114,8 +119,21 @@ def _cleanup_finished_queues() -> None:
         return
     for jid in list(_job_events):
         job = get_job(jid)
-        if not job or job["status"] in ("done", "failed"):
+        if not job or job["status"] in ("done", "failed", "cancelled"):
             _job_events.pop(jid, None)
+            _cancelled_jobs.discard(jid)
+
+
+def _build_event_details(state: dict) -> dict:
+    """Extract lightweight live progress details from accumulated pipeline state."""
+    return {
+        "sub_questions": state.get("sub_questions", []),
+        "web_count": len(state.get("web_results", [])),
+        "paper_count": len(state.get("paper_results", [])),
+        "iterations": state.get("iterations", 0),
+        "critique": state.get("critique") or None,
+        "follow_up_queries": state.get("follow_up_queries", []),
+    }
 
 
 async def _run_research(job_id: str, topic: str, depth: str, compiled_graph) -> None:
@@ -145,32 +163,57 @@ async def _run_research(job_id: str, topic: str, depth: str, compiled_graph) -> 
         accumulated_state = dict(initial_state)
         last_status = None
 
+        if job_id in _cancelled_jobs:
+            raise _JobCancelledError()
+
         update_job(job_id, status="running")
 
-        for step in compiled_graph.stream(initial_state):
-            # Each step is a dict of {node_name: state_update}
-            for node_name, state_update in step.items():
-                accumulated_state.update(state_update)
-                current_status = state_update.get("status", last_status)
-                # Defer "done" until report and final state are persisted to DB
-                if current_status and current_status != last_status and current_status != "done":
-                    msg, progress = STATUS_MESSAGES.get(
-                        current_status,
-                        (f"Working ({current_status})...", 50),
-                    )
-                    _emit({
-                        "status": current_status,
-                        "message": msg,
-                        "progress": progress,
-                        "node": node_name,
-                    })
-                    update_job(job_id, status=current_status)
-                    last_status = current_status
+        stream_iter = iter(compiled_graph.stream(initial_state))
+        try:
+            while True:
+                if job_id in _cancelled_jobs:
+                    raise _JobCancelledError()
+                try:
+                    step = next(stream_iter)
+                except StopIteration:
+                    break
+                if job_id in _cancelled_jobs:
+                    raise _JobCancelledError()
+                # Each step is a dict of {node_name: state_update}
+                for node_name, state_update in step.items():
+                    if job_id in _cancelled_jobs:
+                        raise _JobCancelledError()
+                    accumulated_state.update(state_update)
+                    current_status = state_update.get("status", last_status)
+                    # Defer "done" until report and final state are persisted to DB
+                    if current_status and current_status != last_status and current_status != "done":
+                        msg, progress = STATUS_MESSAGES.get(
+                            current_status,
+                            (f"Working ({current_status})...", 50),
+                        )
+                        _emit({
+                            "status": current_status,
+                            "message": msg,
+                            "progress": progress,
+                            "node": node_name,
+                            "details": _build_event_details(accumulated_state),
+                        })
+                        update_job(job_id, status=current_status)
+                        last_status = current_status
+        finally:
+            if hasattr(stream_iter, "close"):
+                stream_iter.close()
+
+        if job_id in _cancelled_jobs:
+            raise _JobCancelledError()
 
         return accumulated_state
 
     try:
         final_state = await asyncio.to_thread(_execute_pipeline)
+
+        if job_id in _cancelled_jobs:
+            raise _JobCancelledError()
 
         # ── Done ───────────────────────────────────────────────────────
         duration = time.time() - start_time
@@ -188,7 +231,19 @@ async def _run_research(job_id: str, topic: str, depth: str, compiled_graph) -> 
             "status": "done",
             "message": "✅ Report complete!",
             "progress": 100,
+            "details": _build_event_details(final_state),
         })
+
+    except (_JobCancelledError, asyncio.CancelledError):
+        duration = time.time() - start_time
+        logger.info("Research job %s cancelled", job_id)
+        update_job(job_id, status="cancelled", duration_seconds=duration)
+        if job_id not in _cancelled_jobs:
+            await queue.put({
+                "status": "cancelled",
+                "message": "🛑 Research cancelled.",
+                "progress": 100,
+            })
 
     except Exception as e:
         duration = time.time() - start_time
@@ -199,6 +254,10 @@ async def _run_research(job_id: str, topic: str, depth: str, compiled_graph) -> 
             "message": f"❌ Error: {e}",
             "progress": 100,
         })
+
+    finally:
+        _cancelled_jobs.discard(job_id)
+        _job_tasks.pop(job_id, None)
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────
@@ -228,9 +287,74 @@ async def start_research(req: ResearchRequest, request: Request):
 
     # Use graph compiled once at startup
     compiled_graph = request.app.state.compiled_graph
-    asyncio.create_task(_run_research(job_id, topic, req.depth, compiled_graph))
+    task = asyncio.create_task(_run_research(job_id, topic, req.depth, compiled_graph))
+    _job_tasks[job_id] = task
     logger.info("Started research job %s: topic=%r depth=%s", job_id, topic, req.depth)
     return {"job_id": job_id}
+
+
+@app.get("/research")
+async def get_research_history(limit: int = 20):
+    """List recent research jobs (metadata only)."""
+    safe_limit = min(max(limit, 1), 100)
+    return {"jobs": list_jobs(limit=safe_limit)}
+
+
+@app.post("/research/{job_id}/cancel")
+async def cancel_research(job_id: str):
+    """Cancel an in-progress research job to stop further agent calls."""
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    if job["status"] in ("done", "failed", "cancelled"):
+        return {"job_id": job_id, "status": job["status"], "cancelled": False}
+
+    _cancelled_jobs.add(job_id)
+    update_job(job_id, status="cancelled")
+
+    queue = _job_events.get(job_id)
+    if queue is not None:
+        await queue.put({
+            "status": "cancelled",
+            "message": "🛑 Research cancelled.",
+            "progress": 100,
+        })
+
+    task = _job_tasks.get(job_id)
+    if task and not task.done():
+        task.cancel()
+
+    logger.info("Cancellation requested for job %s", job_id)
+    return {"job_id": job_id, "status": "cancelled", "cancelled": True}
+
+
+@app.delete("/research/{job_id}")
+async def remove_research_job(job_id: str):
+    """Delete a research job (cancelling it first if still active)."""
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    if job["status"] not in ("done", "failed", "cancelled"):
+        _cancelled_jobs.add(job_id)
+        queue = _job_events.pop(job_id, None)
+        if queue is not None:
+            await queue.put({
+                "status": "cancelled",
+                "message": "🛑 Research cancelled.",
+                "progress": 100,
+            })
+        task = _job_tasks.get(job_id)
+        if task and not task.done():
+            task.cancel()
+
+    _job_events.pop(job_id, None)
+    deleted = delete_job(job_id)
+    export_path = REPORTS_DIR / f"report_{job_id[:8]}.md"
+    if export_path.exists():
+        export_path.unlink(missing_ok=True)
+    return {"deleted": deleted, "job_id": job_id}
 
 
 @app.get("/research/{job_id}/stream")
@@ -240,7 +364,7 @@ async def stream_events(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    if job["status"] in ("done", "failed") and job_id not in _job_events:
+    if job["status"] in ("done", "failed", "cancelled") and job_id not in _job_events:
         msg, progress = STATUS_MESSAGES[job["status"]]
 
         async def terminal_event():
@@ -262,7 +386,7 @@ async def stream_events(job_id: str):
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=120)
                 yield {"event": "status", "data": json.dumps(event)}
-                if event.get("status") in ("done", "failed"):
+                if event.get("status") in ("done", "failed", "cancelled"):
                     _job_events.pop(job_id, None)
                     break
             except asyncio.TimeoutError:
@@ -278,6 +402,9 @@ async def get_report(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
+    if job["status"] == "cancelled":
+        raise HTTPException(status_code=409, detail="Research job was cancelled")
+
     if job["status"] not in ("done", "failed"):
         return JSONResponse(
             status_code=202,
@@ -285,15 +412,21 @@ async def get_report(job_id: str):
         )
 
     state = job.get("state_json") or {}
+    web_results = state.get("web_results", [])
+    paper_results = state.get("paper_results", [])
     return {
         "markdown": job.get("report", ""),
         "metadata": {
             "topic": job["topic"],
             "depth": job["depth"],
             "iterations": state.get("iterations", 1),
-            "sources_count": len(state.get("web_results", [])) + len(state.get("paper_results", [])),
+            "sources_count": len(web_results) + len(paper_results),
             "errors": state.get("errors", []),
             "duration_seconds": job.get("duration_seconds"),
+        },
+        "sources": {
+            "web": web_results,
+            "papers": paper_results,
         },
     }
 

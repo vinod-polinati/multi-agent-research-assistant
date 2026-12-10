@@ -5,8 +5,8 @@ import asyncio
 import pytest
 from fastapi.testclient import TestClient
 
-from db import create_job, get_job
-from main import _job_events, _run_research, app
+from db import create_job, get_job, count_active_jobs
+from main import _cancelled_jobs, _job_events, _run_research, app
 
 
 @pytest.fixture
@@ -93,4 +93,62 @@ class TestRunResearchPipeline:
         while not queue.empty():
             events.append(queue.get_nowait())
         assert [e["status"] for e in events] == ["planning", "web_research", "paper_research", "done"]
+        assert events[0]["details"]["sub_questions"] == ["q1"]
+        assert events[1]["details"]["web_count"] == 1
+        assert events[2]["details"]["paper_count"] == 1
+        assert body["sources"]["web"] == [{"url": "https://a.com"}]
+        assert body["sources"]["papers"] == [{"arxiv_id": "123"}]
         assert get_job(job_id)["report"] == "# Final Report"
+
+    def test_cancelled_pipeline_stops_before_remaining_nodes(self, client):
+        job_id = create_job("LLMs", "deep")
+        _job_events[job_id] = asyncio.Queue()
+
+        executed = []
+
+        def fake_stream(_state):
+            executed.append("supervisor")
+            _cancelled_jobs.add(job_id)
+            yield {"supervisor": {"sub_questions": ["q1"], "status": "planning"}}
+            executed.append("web_researcher")
+            yield {"web_researcher": {"web_results": [], "status": "web_research"}}
+
+        mock_graph = MagicMock()
+        mock_graph.stream.side_effect = fake_stream
+
+        asyncio.run(_run_research(job_id, "LLMs", "deep", mock_graph))
+
+        assert get_job(job_id)["status"] == "cancelled"
+        assert executed == ["supervisor"]
+        _job_events.pop(job_id, None)
+
+
+class TestHistoryAndCancellationEndpoints:
+    @patch("main._run_research")
+    def test_list_cancel_and_delete_job(self, mock_run, client):
+        resp = client.post("/research", json={"topic": "Quantum AI", "depth": "deep"})
+        job_id = resp.json()["job_id"]
+        assert count_active_jobs() == 1
+
+        list_resp = client.get("/research")
+        assert list_resp.status_code == 200
+        assert any(j["id"] == job_id for j in list_resp.json()["jobs"])
+
+        cancel_resp = client.post(f"/research/{job_id}/cancel")
+        assert cancel_resp.status_code == 200
+        assert cancel_resp.json()["cancelled"] is True
+        assert count_active_jobs() == 0
+
+        report_resp = client.get(f"/research/{job_id}/report")
+        assert report_resp.status_code == 409
+
+        del_resp = client.delete(f"/research/{job_id}")
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted"] is True
+        assert client.get(f"/research/{job_id}/report").status_code == 404
+
+    def test_cancel_nonexistent_404(self, client):
+        assert client.post("/research/nonexistent/cancel").status_code == 404
+
+    def test_delete_nonexistent_404(self, client):
+        assert client.delete("/research/nonexistent").status_code == 404
