@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
-from agents.paper_reader import _is_relevant
+from agents.paper_reader import (
+    _build_arxiv_queries,
+    _is_relevant,
+    _reconstruct_openalex_abstract,
+    paper_reader_node,
+)
 from agents.supervisor import supervisor_node
 from agents.web_researcher import web_researcher_node
 from graph import post_critic_router, post_paper_reader_router
@@ -142,3 +147,52 @@ class TestResultAccumulation:
         update = web_researcher_node(sample_state_with_results)
         urls = [r["url"] for r in update["web_results"]]
         assert urls == ["https://example.com/llm-2026", "https://example.com/new-result"]
+
+
+class TestArxivQueryAndRateLimitFallback:
+    def test_build_arxiv_queries_cleans_unicode_and_fluff(self):
+        topic = "recent advancements in Agentic AI"
+        subs = [
+            "What is the most up\u2011to\u2011date definition and scope of \u201cAgentic AI\u201d as presented in the latest 2026 scholarly articles?",
+            "What major breakthroughs in Agentic AI safety mechanisms occurred in mid\u20112026?",
+        ]
+        queries = _build_arxiv_queries(topic, subs, max_queries=2)
+        assert queries[0] == "Agentic AI"
+        assert len(queries) == 2
+        assert "2026" not in queries[1]
+        assert "\u201c" not in queries[1]
+
+    def test_reconstruct_openalex_abstract(self):
+        idx = {"Agentic": [0], "AI": [1], "improves": [2], "planning.": [3]}
+        assert _reconstruct_openalex_abstract(idx) == "Agentic AI improves planning."
+
+    @patch("agents.paper_reader._search_openalex")
+    @patch("agents.paper_reader._fetch_arxiv_results")
+    @patch("agents.paper_reader.get_llm")
+    def test_arxiv_429_stops_hammering_and_uses_openalex_fallback(
+        self, mock_get_llm, mock_fetch, mock_openalex, sample_state_empty
+    ):
+        import arxiv
+
+        mock_get_llm.return_value = MagicMock()
+        mock_fetch.side_effect = arxiv.HTTPError("https://export.arxiv.org/api/query", 0, 429)
+        mock_openalex.return_value = [
+            {
+                "arxiv_id": "https://doi.org/10.1000/agentic",
+                "title": "Agentic AI Survey",
+                "published": "2026-05-01",
+                "categories": ["Artificial Intelligence"],
+                "summary": "Survey of agentic architectures.",
+                "key_findings": [],
+            }
+        ]
+
+        sample_state_empty["topic"] = "Agentic AI"
+        sample_state_empty["sub_questions"] = ["What is Agentic AI?", "Safety in Agentic AI?"]
+        update = paper_reader_node(sample_state_empty)
+
+        assert mock_fetch.call_count == 1
+        assert mock_openalex.call_count == 1
+        assert len(update["paper_results"]) == 1
+        assert update["paper_results"][0]["title"] == "Agentic AI Survey"
+        assert update["errors"] == []

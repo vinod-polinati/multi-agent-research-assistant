@@ -13,10 +13,13 @@ Responsibilities:
 from __future__ import annotations
 
 import logging
+import re
 import tempfile
+import time
 
 import arxiv
 import fitz  # PyMuPDF
+import httpx
 from langchain_core.messages import SystemMessage, HumanMessage
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
@@ -133,33 +136,184 @@ def _download_pdf(result: arxiv.Result, dirpath: str) -> str:
     return result.download_pdf(dirpath=dirpath)
 
 
+# ── Query normalization & fallback helpers ────────────────────────────
+
+_QUERY_STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have",
+    "how", "in", "into", "is", "it", "its", "of", "on", "or", "that", "the", "their",
+    "these", "this", "those", "to", "was", "were", "what", "which", "who", "why",
+    "with", "about", "across", "advances", "advancements", "announced", "announcements",
+    "articles", "based", "breakthroughs", "capabilities", "companies", "communities",
+    "contexts", "current", "definition", "deployments", "developments", "emerging",
+    "including", "industry", "key", "labs", "latest", "launched", "major", "mechanisms",
+    "mid", "milestones", "months", "most", "new", "notable", "occurred", "offerings",
+    "open", "past", "performance", "present", "presented", "real", "recent", "research",
+    "scholarly", "scope", "source", "state", "systems", "today", "up", "date", "using",
+    "whitepapers", "world",
+}
+
+
+def _clean_keywords(text: str, max_terms: int = 5) -> str:
+    """Convert a verbose natural-language prompt into concise ASCII search keywords."""
+    normalized = (
+        text.replace("\u2010", "-")
+        .replace("\u2011", "-")
+        .replace("\u2012", "-")
+        .replace("\u2013", " ")
+        .replace("\u2014", " ")
+        .replace("\u2018", " ")
+        .replace("\u2019", " ")
+        .replace("\u201c", " ")
+        .replace("\u201d", " ")
+    )
+    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-]*", normalized)
+    keywords: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        low = token.lower().strip("-")
+        if not low or len(low) < 2:
+            continue
+        if low in _QUERY_STOP_WORDS:
+            continue
+        if re.fullmatch(r"20\d{2}", low):
+            continue
+        if low not in seen:
+            seen.add(low)
+            keywords.append(token)
+        if len(keywords) >= max_terms:
+            break
+    return " ".join(keywords)
+
+
+def _build_arxiv_queries(topic: str, sub_questions: list[str], max_queries: int = 2) -> list[str]:
+    """Build deduplicated, keyword-focused queries to avoid arXiv rate limits."""
+    queries: list[str] = []
+    seen_norm: set[str] = set()
+
+    candidates = [topic] + list(sub_questions or [])
+    for candidate in candidates:
+        cleaned = _clean_keywords(candidate)
+        if not cleaned:
+            continue
+        norm = " ".join(sorted(cleaned.lower().split()))
+        if norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+        queries.append(cleaned)
+        if len(queries) >= max_queries:
+            break
+
+    if not queries and topic.strip():
+        queries.append(topic.strip()[:120])
+    return queries
+
+
+def _reconstruct_openalex_abstract(inverted_index: dict | None) -> str:
+    """Reconstruct plain text abstract from OpenAlex abstract_inverted_index."""
+    if not inverted_index or not isinstance(inverted_index, dict):
+        return ""
+    words_by_pos: list[tuple[int, str]] = []
+    for word, positions in inverted_index.items():
+        for pos in positions:
+            words_by_pos.append((pos, word))
+    words_by_pos.sort(key=lambda item: item[0])
+    return " ".join(word for _, word in words_by_pos)
+
+
+def _search_openalex(query: str, max_results: int = 3) -> list[dict]:
+    """Fallback academic paper search via OpenAlex when arXiv returns HTTP 429."""
+    resp = httpx.get(
+        "https://api.openalex.org/works",
+        params={
+            "search": query,
+            "per-page": max_results,
+            "filter": "has_abstract:true",
+        },
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    works = resp.json().get("results", [])
+
+    papers: list[dict] = []
+    for work in works:
+        title = (work.get("title") or "").strip()
+        if not title:
+            continue
+        ids = work.get("ids") or {}
+        primary_loc = work.get("primary_location") or {}
+        paper_url = (
+            ids.get("arxiv")
+            or ids.get("doi")
+            or primary_loc.get("landing_page_url")
+            or work.get("id")
+            or ""
+        )
+        abstract = _reconstruct_openalex_abstract(work.get("abstract_inverted_index"))
+        topics = [
+            c.get("display_name")
+            for c in (work.get("concepts") or [])[:3]
+            if c.get("display_name")
+        ]
+        papers.append({
+            "arxiv_id": paper_url,
+            "title": title,
+            "published": work.get("publication_date") or "",
+            "categories": topics,
+            "summary": abstract[:600] if abstract else "Abstract unavailable.",
+            "key_findings": [],
+        })
+    return papers
+
+
+def _fetch_arxiv_results(client: arxiv.Client, search: arxiv.Search) -> list[arxiv.Result]:
+    """Fetch arXiv search results with controlled backoff on HTTP 429 / 5xx."""
+    for attempt in range(2):
+        try:
+            return list(client.results(search))
+        except arxiv.HTTPError as err:
+            if err.status in (429, 500, 502, 503, 504) and attempt == 0:
+                logger.warning("ArXiv HTTP %s; backing off 4s before retry", err.status)
+                time.sleep(4)
+                continue
+            raise
+    return []
+
+
 # ── Main node ─────────────────────────────────────────────────────────
 
 def paper_reader_node(state: ResearchState) -> dict:
-    """LangGraph node: searches ArXiv, downloads papers, and summarises them."""
+    """LangGraph node: searches ArXiv (with OpenAlex fallback), extracts PDFs, and summarises."""
 
     llm = get_llm(temperature=LLM_TEMPERATURE_ANALYSIS)
     sub_questions = state.get("sub_questions", [])
     topic = state.get("topic", "")
+    depth = state.get("depth", "quick")
     paper_results: list[dict] = list(state.get("paper_results", []))
     seen_ids: set[str] = {p.get("arxiv_id") for p in paper_results if p.get("arxiv_id")}
     errors: list[str] = list(state.get("errors", []))
 
-    arxiv_client = arxiv.Client()
+    max_queries = 3 if depth == "deep" else 2
+    queries = _build_arxiv_queries(topic, sub_questions, max_queries=max_queries)
+    max_fetch = MAX_ARXIV_RESULTS_PER_QUERY * 2
+    arxiv_client = arxiv.Client(page_size=max_fetch, delay_seconds=3.5, num_retries=0)
 
-    for i, question in enumerate(sub_questions):
+    arxiv_rate_limited = False
+
+    for i, query in enumerate(queries):
+        if arxiv_rate_limited:
+            break
         try:
-            logger.info("ArXiv search [%d/%d]: %s", i + 1, len(sub_questions), question)
+            logger.info("ArXiv search [%d/%d]: %s", i + 1, len(queries), query)
 
             search = arxiv.Search(
-                query=question,
-                max_results=MAX_ARXIV_RESULTS_PER_QUERY * 2,  # fetch extra to allow filtering
+                query=query,
+                max_results=max_fetch,
                 sort_by=arxiv.SortCriterion.SubmittedDate,
                 sort_order=arxiv.SortOrder.Descending,
             )
 
             relevant_count = 0
-            for result in arxiv_client.results(search):
+            for result in _fetch_arxiv_results(arxiv_client, search):
                 if result.entry_id and result.entry_id in seen_ids:
                     continue
 
@@ -216,10 +370,37 @@ def paper_reader_node(state: ResearchState) -> dict:
 
                 paper_results.append(paper_entry)
 
+        except arxiv.HTTPError as e:
+            if e.status == 429:
+                arxiv_rate_limited = True
+                logger.warning("ArXiv rate-limited (HTTP 429) on query %r; switching to OpenAlex fallback", query)
+            else:
+                error_msg = f"ArXiv HTTP {e.status} for query '{query}'"
+                logger.warning(error_msg)
+                errors.append(error_msg)
         except Exception as e:
-            error_msg = f"ArXiv search failed for query '{question}': {e}"
+            error_msg = f"ArXiv search failed for query '{query}': {e}"
             logger.warning(error_msg)
             errors.append(error_msg)
+
+    if arxiv_rate_limited and queries:
+        fallback_query = queries[0]
+        try:
+            fallback_papers = _search_openalex(fallback_query, max_results=MAX_ARXIV_RESULTS_PER_QUERY)
+            added = 0
+            for fp in fallback_papers:
+                pid = fp.get("arxiv_id")
+                if pid and pid in seen_ids:
+                    continue
+                if pid:
+                    seen_ids.add(pid)
+                paper_results.append(fp)
+                added += 1
+            if added == 0:
+                errors.append("ArXiv rate-limited (HTTP 429) and fallback returned no papers.")
+        except Exception as fallback_err:
+            logger.warning("OpenAlex fallback failed: %s", fallback_err)
+            errors.append("ArXiv rate-limited (HTTP 429); fallback academic search also failed.")
 
     logger.info("Paper reader collected %d relevant results", len(paper_results))
     return {

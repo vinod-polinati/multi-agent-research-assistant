@@ -1001,34 +1001,6 @@ body::before {
     flex-wrap: wrap;
 }
 
-.error-banner {
-    padding: 14px 18px;
-    margin-bottom: 16px;
-    border-color: rgba(251, 191, 36, 0.35);
-    background: rgba(251, 191, 36, 0.06);
-}
-
-.error-banner__header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--warning);
-}
-
-.error-banner__list {
-    margin-top: 10px;
-    padding-left: 18px;
-    font-size: 12px;
-    font-family: var(--font-mono);
-    color: var(--text-secondary);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
 /* ── Report Layout & TOC ───────────────────────────────────── */
 .report-layout {
     display: flex;

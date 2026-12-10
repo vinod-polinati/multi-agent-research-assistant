@@ -82,9 +82,6 @@
     const retryBtn = $('#retry-btn');
 
     const reportMeta = $('#report-meta');
-    const reportErrorsBanner = $('#report-errors-banner');
-    const reportErrorsList = $('#report-errors-list');
-    const toggleErrorsBtn = $('#toggle-errors-btn');
     const tabReport = $('#tab-report');
     const tabSources = $('#tab-sources');
     const sourcesTabCount = $('#sources-tab-count');
@@ -887,32 +884,7 @@
             <span class="meta-chip">⏱️ ${duration}</span>
             <span class="meta-chip">${meta.depth === 'deep' ? '🔬 Deep' : '⚡ Quick'}</span>
         `;
-
-        renderReportErrors(meta.errors);
     }
-
-    function renderReportErrors(errors) {
-        reportErrorsList.innerHTML = '';
-        reportErrorsList.classList.add('hidden');
-        toggleErrorsBtn.textContent = 'Show details';
-
-        if (!Array.isArray(errors) || errors.length === 0) {
-            reportErrorsBanner.classList.add('hidden');
-            return;
-        }
-
-        errors.forEach((errMsg) => {
-            const li = document.createElement('li');
-            li.textContent = String(errMsg);
-            reportErrorsList.appendChild(li);
-        });
-        reportErrorsBanner.classList.remove('hidden');
-    }
-
-    toggleErrorsBtn.addEventListener('click', () => {
-        const isHidden = reportErrorsList.classList.toggle('hidden');
-        toggleErrorsBtn.textContent = isHidden ? 'Show details' : 'Hide details';
-    });
 
     // ── Report | Sources Tabs ─────────────────────────────────────
     function setActiveTab(tabName) {
@@ -989,7 +961,8 @@
 
             const badge = document.createElement('span');
             badge.className = kind === 'web' ? 'source-badge source-badge--web' : 'source-badge source-badge--paper';
-            badge.textContent = kind === 'web' ? '🌐 Web' : '📄 arXiv Paper';
+            const isArxiv = kind === 'paper' && String(data.arxiv_id || '').includes('arxiv.org');
+            badge.textContent = kind === 'web' ? '🌐 Web' : (isArxiv ? '📄 arXiv Paper' : '📄 Academic Paper');
             topRow.appendChild(badge);
 
             if (kind === 'web' && typeof data.relevance_score === 'number') {
